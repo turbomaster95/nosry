@@ -109,23 +109,23 @@ void VM_disassemble_inst(const Inst *inst, u32 pc, char *buf, size_t buf_size) {
         case OP_RET:
             snprintf(buf, buf_size, "RET");
             break;
-        case OP_LOAD:
-            snprintf(buf, buf_size, "LOAD     R%u, [R%u + %ld]", inst->dest, inst->src, inst->imm);
-            break;
         case OP_LOAD_PC:
             snprintf(buf, buf_size, "LOAD_PC  R%u, [PC + %ld]", inst->dest, inst->imm);
-            break;
-        case OP_STORE:
-            snprintf(buf, buf_size, "STORE    [R%u + %ld], R%u", inst->dest, inst->imm, inst->src);
-            break;
-        case OP_LOADB:
-            snprintf(buf, buf_size, "LOADB    R%u, [R%u + %ld]", inst->dest, inst->src, inst->imm);
             break;
         case OP_LOADB_PC:
             snprintf(buf, buf_size, "LOADB_PC R%u, [PC + %ld]", inst->dest, inst->imm);
             break;
+        case OP_LOAD:
+            snprintf(buf, buf_size, "LOAD     R%u, [R%u %s %d]", inst->dest, inst->src, (i32)inst->imm < 0 ? "-" : "+", (i32)inst->imm < 0 ? -(i32)inst->imm : (i32)inst->imm);
+            break;
+        case OP_STORE:
+            snprintf(buf, buf_size, "STORE    [R%u %s %d], R%u", inst->dest, (i32)inst->imm < 0 ? "-" : "+", (i32)inst->imm < 0 ? -(i32)inst->imm : (i32)inst->imm, inst->src);
+            break;
+        case OP_LOADB:
+            snprintf(buf, buf_size, "LOADB    R%u, [R%u %s %d]", inst->dest, inst->src, (i32)inst->imm < 0 ? "-" : "+", (i32)inst->imm < 0 ? -(i32)inst->imm : (i32)inst->imm);
+            break;
         case OP_STOREB:
-            snprintf(buf, buf_size, "STOREB   [R%u + %ld], R%u", inst->dest, inst->imm, inst->src);
+            snprintf(buf, buf_size, "STOREB   [R%u %s %d], R%u", inst->dest, (i32)inst->imm < 0 ? "-" : "+", (i32)inst->imm < 0 ? -(i32)inst->imm : (i32)inst->imm, inst->src);
             break;
         case OP_SYS:
             snprintf(buf, buf_size, "SYS      0x%lX", inst->imm);
