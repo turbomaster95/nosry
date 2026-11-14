@@ -197,7 +197,7 @@ static inline void VM_clear_strings(VM *vm) {
     if (!vm) return;
 
     for (u32 i = 0; i < vm->str_table.count; i++) {
-        free(vm->str_table.strings[i]);
+        GLUEFREE(vm->str_table.strings[i]);
         vm->str_table.strings[i] = NULL;
     }
 
