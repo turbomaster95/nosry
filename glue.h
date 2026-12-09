@@ -8,6 +8,9 @@
 // By default, nosry is a 32-bit VM. to make it 64-bit, you can uncomment this line
 // #define NOSRY_64BIT
 
+// if you want to disable float support, uncomment this
+// #define NOSRY_NO_FLOAT
+
 // Unsigned Integers
 typedef uint8_t  u8;
 typedef uint16_t u16;
