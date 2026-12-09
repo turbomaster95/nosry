@@ -1,3 +1,4 @@
+
 #ifndef VM_H
 #define VM_H
 
@@ -6,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <inttypes.h>
 
 #ifdef NOSRY_GLUE_GLOBAL
@@ -130,6 +132,21 @@ enum VMOpcodes {
     OP_HALT = 0xFF
 };
 
+// Fault codes for the fault handler
+enum VMFaultCode {
+    VM_FAULT_NONE = 0,
+    VM_FAULT_DIV_BY_ZERO,
+    VM_FAULT_MOD_BY_ZERO,
+    VM_FAULT_CALL_STACK_OVERFLOW,
+    VM_FAULT_CALL_STACK_UNDERFLOW,
+    VM_FAULT_INVALID_OPCODE,
+    VM_FAULT_UNHANDLED_SYSCALL,
+    VM_FAULT_OUT_OF_BOUNDS,     /* memory access outside RAM/ROM */
+    VM_FAULT_BAD_REGISTER,      /* register index >= MAX_REGS */
+    VM_FAULT_STACK_OVERFLOW,    /* data stack push when full */
+    VM_FAULT_STACK_UNDERFLOW    /* data stack pop when empty */
+};
+
 typedef struct __attribute__((packed)) Inst {
     u8       opcode;
     u8       dest;
@@ -151,6 +168,10 @@ typedef struct StringTable {
 struct VM;
 typedef void (*VMSyscallHandler)(struct VM *vm, Memory *mem, u32 sys_code);
 
+// Return 0 to resume execution, non-zero to halt the VM. The hook can
+// modify vm state (PC, regs, flags) before resuming
+typedef int  (*VMFaultHandler)(struct VM *vm, Memory *mem, int fault_code, const char *message);
+
 typedef struct VM {
     vword regs[MAX_REGS];
     vword flags;
@@ -162,6 +183,8 @@ typedef struct VM {
     Inst current_inst;
     int is_running;
     VMSyscallHandler syscall_handler;
+    VMFaultHandler   fault_handler;
+    int last_fault; // fault code from most recent VM_fault()
     StringTable str_table;
 } VM;
 
@@ -181,10 +204,13 @@ static inline int VM_register_str(VM *vm, const char *str) {
         return -1;
     }
 
-    char *copy = strdup(str);
+    size_t len = strlen(str);
+    char *copy = (char *)GLUEMALLOC(len + 1);
     if (!copy) {
         return -1;
     }
+
+    memcpy(copy, str, len + 1);
 
     u32 id = vm->str_table.count;
     vm->str_table.strings[id] = copy;
@@ -195,21 +221,24 @@ static inline int VM_register_str(VM *vm, const char *str) {
 
 static inline void VM_clear_strings(VM *vm) {
     if (!vm) return;
-
     for (u32 i = 0; i < vm->str_table.count; i++) {
         GLUEFREE(vm->str_table.strings[i]);
         vm->str_table.strings[i] = NULL;
     }
-
     vm->str_table.count = 0;
 }
 
 static inline const char *VM_get_string(const VM *vm, u32 id) {
-    if (!vm || id >= vm->str_table.count) {
-        return NULL;
-    }
-
+    if (!vm || id >= vm->str_table.count) return NULL;
     return vm->str_table.strings[id];
+}
+
+static inline void VM_set_fault_handler(VM *vm, VMFaultHandler handler) {
+    if (vm) vm->fault_handler = handler;
+}
+
+static inline int VM_last_fault(const VM *vm) {
+    return vm ? vm->last_fault : VM_FAULT_NONE;
 }
 
 static inline void VM_reset(VM *vm, Memory *mem) {
@@ -220,6 +249,8 @@ static inline void VM_reset(VM *vm, Memory *mem) {
     vm->CSP = MAX_STACK_SIZE;
     vm->is_running = 1;
     vm->syscall_handler = NULL;
+    vm->fault_handler = NULL;
+    vm->last_fault = VM_FAULT_NONE;
 
     StringTable new_str_tbl = {0};
     vm->str_table = new_str_tbl;
@@ -233,342 +264,423 @@ static inline void VM_reset(VM *vm, Memory *mem) {
     memset(mem->ram, 0, sizeof(mem->ram));
 }
 
-static inline void VM_update_flags(VM *vm, vsword result) {
-    vm->flags = 0;
-    if ((vword)result == 0) vm->flags |= FLAG_ZERO;
-    if (result < 0)       vm->flags |= FLAG_NEGATIVE;
+static inline int VM_fault(VM *vm, Memory *mem, int fault_code, const char *fmt, ...) {
+    (void)mem;
+    vm->last_fault = fault_code;
+
+    char msg[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    if (vm->fault_handler) {
+        if (vm->fault_handler(vm, mem, fault_code, msg) == 0) {
+            return 0; /* hook handled it — resume */
+        }
+    } else {
+        PRINTF("Fault: %s\n", msg);
+    }
+
+    vm->is_running = 0;
+    return fault_code;
 }
 
+/* Adding a new opcode:
+ *   1. add the new op to VMOpcodes
+ *   2. add a VMOP(OP_XXX) line in VM_DISPATCH_TABLE
+ *   3. add a handler like: op_OP_XXX: ... goto vm_fetch;
+ */
+
+#define VM_DISPATCH_TABLE \
+    VMOP(OP_NOP)            \
+    VMOP(OP_MOV)            \
+    VMOP(OP_MOVR)           \
+    VMOP(OP_MOVPC)          \
+    VMOP(OP_ADD)            \
+    VMOP(OP_ADDI)           \
+    VMOP(OP_SUB)            \
+    VMOP(OP_SUBI)           \
+    VMOP(OP_MUL)            \
+    VMOP(OP_MULI)           \
+    VMOP(OP_DIV)            \
+    VMOP(OP_DIVI)           \
+    VMOP(OP_MOD)            \
+    VMOP(OP_AND)            \
+    VMOP(OP_OR)             \
+    VMOP(OP_XOR)            \
+    VMOP(OP_NOT)            \
+    VMOP(OP_SHR)            \
+    VMOP(OP_SHL)            \
+    VMOP(OP_SHRR)           \
+    VMOP(OP_SHLR)            \
+    VMOP(OP_CMP)            \
+    VMOP(OP_CMPI)           \
+    VMOP(OP_JMP)             \
+    VMOP(OP_JMPO)            \
+    VMOP(OP_JZ)              \
+    VMOP(OP_JNZ)             \
+    VMOP(OP_JLT)             \
+    VMOP(OP_JGT)             \
+    VMOP(OP_JZO)             \
+    VMOP(OP_JNZO)            \
+    VMOP(OP_JLTO)            \
+    VMOP(OP_JGTO)            \
+    VMOP(OP_PUSH)            \
+    VMOP(OP_PUSHI)           \
+    VMOP(OP_POP)             \
+    VMOP(OP_CALL)            \
+    VMOP(OP_CALLR)           \
+    VMOP(OP_RET)             \
+    VMOP(OP_LOAD)            \
+    VMOP(OP_LOAD_PC)         \
+    VMOP(OP_STORE)           \
+    VMOP(OP_LOADB)           \
+    VMOP(OP_LOADB_PC)        \
+    VMOP(OP_STOREB)          \
+    VMOP(OP_SYS)
+
+// #define VMOP(op) &&op_##op,
 static inline int VM_run(VM *vm, const Inst *program, size_t progsize, Memory *mem) {
     if (!vm || !program || !progsize || !mem) return -1;
     if (progsize > ROM_SIZE) return -1;
 
     memcpy(mem->rom, program, sizeof(Inst) * progsize);
 
-    while (vm->is_running && vm->PC < ROM_SIZE) {
-        Inst inst = mem->rom[vm->PC++];
-        vm->current_inst = inst;
+    void *vm_dispatch[256];
+    for (size_t i = 0; i < COUNTOF(vm_dispatch); i++) vm_dispatch[i] = &&vm_default;
+#define VMOP(op) vm_dispatch[op] = &&op_##op;
+    VM_DISPATCH_TABLE
+#undef VMOP
 
-        switch (inst.opcode) {
-            case OP_NOP:
-                break;
+    register vword *regs  = vm->regs;
+    register vword  flags = vm->flags;
+    register vword  pc    = vm->PC;
+    register vword  sp    = vm->SP;
+    register vword  csp   = vm->CSP;
+    Inst inst;
 
-            case OP_MOV:
-                if (inst.dest < MAX_REGS) vm->regs[inst.dest] = inst.imm;
-                break;
+#define VM_SYNC_STATE() do { \
+        vm->PC = pc; vm->flags = flags; vm->SP = sp; vm->CSP = csp; \
+        vm->current_inst = inst; \
+    } while (0)
 
-            case OP_MOVR:
-                if (inst.dest < MAX_REGS && inst.src < MAX_REGS)
-                    vm->regs[inst.dest] = vm->regs[inst.src];
-                break;
+#define VM_FAULT_AND_CONTINUE(code, ...) \
+    do { \
+        VM_SYNC_STATE(); \
+        VM_fault(vm, mem, (code), __VA_ARGS__); \
+        pc = vm->PC; flags = vm->flags; sp = vm->SP; csp = vm->CSP; \
+        if (!vm->is_running) goto vm_exit; \
+        goto vm_fetch; \
+    } while (0)
 
-            case OP_MOVPC:
-                if (inst.dest < MAX_REGS) vm->regs[inst.dest] = vm->PC;
-                break;
+#define VM_UPDATE_FLAGS(val) do { \
+        flags = 0; \
+        if ((val) == 0) flags |= FLAG_ZERO; \
+        if ((vsword)(val) < 0) flags |= FLAG_NEGATIVE; \
+    } while (0)
 
-            case OP_ADD:
-                if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
-                    vm->regs[inst.dest] += vm->regs[inst.src];
-                    VM_update_flags(vm, (vsword)vm->regs[inst.dest]);
-                }
-                break;
+vm_fetch:
+    if (!vm->is_running || pc >= (vword)progsize) goto vm_exit;
+    inst = mem->rom[pc++];
+    goto *vm_dispatch[inst.opcode];
 
-            case OP_ADDI:
-                if (inst.dest < MAX_REGS) {
-                    vm->regs[inst.dest] += inst.imm;
-                    VM_update_flags(vm, (vsword)vm->regs[inst.dest]);
-                }
-                break;
+op_OP_NOP:
+    goto vm_fetch;
 
-            case OP_SUB:
-                if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
-                    vm->regs[inst.dest] -= vm->regs[inst.src];
-                    VM_update_flags(vm, (vsword)vm->regs[inst.dest]);
-                }
-                break;
+op_OP_MOV:
+    if (inst.dest < MAX_REGS) regs[inst.dest] = inst.imm;
+    goto vm_fetch;
 
-            case OP_SUBI:
-                if (inst.dest < MAX_REGS) {
-                    vm->regs[inst.dest] -= inst.imm;
-                    VM_update_flags(vm, (vsword)vm->regs[inst.dest]);
-                }
-                break;
+op_OP_MOVR:
+    if (inst.dest < MAX_REGS && inst.src < MAX_REGS)
+        regs[inst.dest] = regs[inst.src];
+    goto vm_fetch;
 
-            case OP_MUL:
-                if (inst.dest < MAX_REGS && inst.src < MAX_REGS)
-                    vm->regs[inst.dest] *= vm->regs[inst.src];
-                break;
+op_OP_MOVPC:
+    if (inst.dest < MAX_REGS) regs[inst.dest] = pc;
+    goto vm_fetch;
 
-            case OP_MULI:
-                if (inst.dest < MAX_REGS) vm->regs[inst.dest] *= inst.imm;
-                break;
+op_OP_ADD:
+    if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
+        regs[inst.dest] += regs[inst.src];
+        VM_UPDATE_FLAGS(regs[inst.dest]);
+    }
+    goto vm_fetch;
 
-            case OP_DIV:
-                if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
-                    if (vm->regs[inst.src] == 0) { PRINTF("Fault: Div by 0\n"); vm->is_running = 0; break; }
-                    vm->regs[inst.dest] /= vm->regs[inst.src];
-                }
-                break;
+op_OP_ADDI:
+    if (inst.dest < MAX_REGS) {
+        regs[inst.dest] += inst.imm;
+        VM_UPDATE_FLAGS(regs[inst.dest]);
+    }
+    goto vm_fetch;
 
-            case OP_DIVI:
-                if (inst.dest < MAX_REGS) {
-                    if (inst.imm == 0) { PRINTF("Fault: Div by 0\n"); vm->is_running = 0; break; }
-                    vm->regs[inst.dest] /= inst.imm;
-                }
-                break;
+op_OP_SUB:
+    if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
+        regs[inst.dest] -= regs[inst.src];
+        VM_UPDATE_FLAGS(regs[inst.dest]);
+    }
+    goto vm_fetch;
 
-            case OP_MOD:
-                if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
-                    if (vm->regs[inst.src] == 0) { PRINTF("Fault: Mod by 0\n"); vm->is_running = 0; break; }
-                    vm->regs[inst.dest] %= vm->regs[inst.src];
-                }
-                break;
+op_OP_SUBI:
+    if (inst.dest < MAX_REGS) {
+        regs[inst.dest] -= inst.imm;
+        VM_UPDATE_FLAGS(regs[inst.dest]);
+    }
+    goto vm_fetch;
 
-            case OP_AND:
-                if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
-                    vm->regs[inst.dest] &= vm->regs[inst.src];
-                    VM_update_flags(vm, (vsword)vm->regs[inst.dest]);
-                }
-                break;
+op_OP_MUL:
+    if (inst.dest < MAX_REGS && inst.src < MAX_REGS)
+        regs[inst.dest] *= regs[inst.src];
+    goto vm_fetch;
 
-            case OP_OR:
-                if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
-                    vm->regs[inst.dest] |= vm->regs[inst.src];
-                    VM_update_flags(vm, (vsword)vm->regs[inst.dest]);
-                }
-                break;
+op_OP_MULI:
+    if (inst.dest < MAX_REGS) regs[inst.dest] *= inst.imm;
+    goto vm_fetch;
 
-            case OP_XOR:
-                if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
-                    vm->regs[inst.dest] ^= vm->regs[inst.src];
-                    VM_update_flags(vm, (vsword)vm->regs[inst.dest]);
-                }
-                break;
+op_OP_DIV:
+    if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
+        if (regs[inst.src] == 0)
+            VM_FAULT_AND_CONTINUE(VM_FAULT_DIV_BY_ZERO, "Div by 0");
+        regs[inst.dest] /= regs[inst.src];
+    }
+    goto vm_fetch;
 
-            case OP_NOT:
-                if (inst.dest < MAX_REGS) {
-                    vm->regs[inst.dest] = ~vm->regs[inst.dest];
-                    VM_update_flags(vm, (vsword)vm->regs[inst.dest]);
-                }
-                break;
+op_OP_DIVI:
+    if (inst.dest < MAX_REGS) {
+        if (inst.imm == 0)
+            VM_FAULT_AND_CONTINUE(VM_FAULT_DIV_BY_ZERO, "Div by 0");
+        regs[inst.dest] /= inst.imm;
+    }
+    goto vm_fetch;
 
-            case OP_SHR:
-                if (inst.dest < MAX_REGS) {
-                    vm->regs[inst.dest] >>= inst.imm;
-                    VM_update_flags(vm, (vsword)vm->regs[inst.dest]);
-                }
-                break;
+op_OP_MOD:
+    if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
+        if (regs[inst.src] == 0)
+            VM_FAULT_AND_CONTINUE(VM_FAULT_MOD_BY_ZERO, "Mod by 0");
+        regs[inst.dest] %= regs[inst.src];
+    }
+    goto vm_fetch;
 
-            case OP_SHL:
-                if (inst.dest < MAX_REGS) {
-                    vm->regs[inst.dest] <<= inst.imm;
-                    VM_update_flags(vm, (vsword)vm->regs[inst.dest]);
-                }
-                break;
+op_OP_AND:
+    if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
+        regs[inst.dest] &= regs[inst.src];
+        VM_UPDATE_FLAGS(regs[inst.dest]);
+    }
+    goto vm_fetch;
 
-            case OP_SHRR:
-                if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
-                    uint32_t shift_amt = (uint32_t)(vm->regs[inst.src] & (sizeof(vword) * 8 - 1));
-                    vm->regs[inst.dest] >>= shift_amt;
-                    VM_update_flags(vm, (vsword)vm->regs[inst.dest]);
-                }
-                break;
+op_OP_OR:
+    if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
+        regs[inst.dest] |= regs[inst.src];
+        VM_UPDATE_FLAGS(regs[inst.dest]);
+    }
+    goto vm_fetch;
 
-            case OP_SHLR:
-                if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
-                    uint32_t shift_amt = (uint32_t)(vm->regs[inst.src] & (sizeof(vword) * 8 - 1));
-                    vm->regs[inst.dest] <<= shift_amt;
-                    VM_update_flags(vm, (vsword)vm->regs[inst.dest]);
-                }
-                break;
+op_OP_XOR:
+    if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
+        regs[inst.dest] ^= regs[inst.src];
+        VM_UPDATE_FLAGS(regs[inst.dest]);
+    }
+    goto vm_fetch;
 
-            case OP_CMP:
-                if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
-                    vsword diff = (vsword)vm->regs[inst.dest] - (vsword)vm->regs[inst.src];
-                    VM_update_flags(vm, diff);
-                }
-                break;
+op_OP_NOT:
+    if (inst.dest < MAX_REGS) {
+        regs[inst.dest] = ~regs[inst.dest];
+        VM_UPDATE_FLAGS(regs[inst.dest]);
+    }
+    goto vm_fetch;
 
-            case OP_CMPI:
-                if (inst.dest < MAX_REGS) {
-                    vsword diff = (vsword)vm->regs[inst.dest] - (vsword)inst.imm;
-                    VM_update_flags(vm, diff);
-                }
-                break;
+op_OP_SHR:
+    if (inst.dest < MAX_REGS) {
+        regs[inst.dest] >>= inst.imm;
+        VM_UPDATE_FLAGS(regs[inst.dest]);
+    }
+    goto vm_fetch;
 
-            case OP_JMP:
-                vm->PC = inst.imm;
-                break;
+op_OP_SHL:
+    if (inst.dest < MAX_REGS) {
+        regs[inst.dest] <<= inst.imm;
+        VM_UPDATE_FLAGS(regs[inst.dest]);
+    }
+    goto vm_fetch;
 
-            case OP_JMPO:
-                vm->PC += inst.imm;
-                break;
+op_OP_SHRR:
+    if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
+        uint32_t shift_amt = (uint32_t)(regs[inst.src] & (sizeof(vword) * 8 - 1));
+        regs[inst.dest] >>= shift_amt;
+        VM_UPDATE_FLAGS(regs[inst.dest]);
+    }
+    goto vm_fetch;
 
-            case OP_JZ:
-                if (vm->flags & FLAG_ZERO) vm->PC = inst.imm;
-                break;
+op_OP_SHLR:
+    if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
+        uint32_t shift_amt = (uint32_t)(regs[inst.src] & (sizeof(vword) * 8 - 1));
+        regs[inst.dest] <<= shift_amt;
+        VM_UPDATE_FLAGS(regs[inst.dest]);
+    }
+    goto vm_fetch;
 
-            case OP_JNZ:
-                if (!(vm->flags & FLAG_ZERO)) vm->PC = inst.imm;
-                break;
+op_OP_CMP:
+    if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
+        vsword diff = (vsword)regs[inst.dest] - (vsword)regs[inst.src];
+        VM_UPDATE_FLAGS((vword)diff);
+    }
+    goto vm_fetch;
 
-            case OP_JLT:
-                if (vm->flags & FLAG_NEGATIVE) vm->PC = inst.imm;
-                break;
+op_OP_CMPI:
+    if (inst.dest < MAX_REGS) {
+        vsword diff = (vsword)regs[inst.dest] - (vsword)inst.imm;
+        VM_UPDATE_FLAGS((vword)diff);
+    }
+    goto vm_fetch;
 
-            case OP_JGT:
-                if (!(vm->flags & (FLAG_ZERO | FLAG_NEGATIVE))) vm->PC = inst.imm;
-                break;
+op_OP_JMP:  pc = inst.imm;                                          goto vm_fetch;
+op_OP_JMPO: pc += inst.imm;                                         goto vm_fetch;
+op_OP_JZ:   if (flags & FLAG_ZERO) pc = inst.imm;                   goto vm_fetch;
+op_OP_JNZ:  if (!(flags & FLAG_ZERO)) pc = inst.imm;                goto vm_fetch;
+op_OP_JLT:  if (flags & FLAG_NEGATIVE) pc = inst.imm;               goto vm_fetch;
+op_OP_JGT:  if (!(flags & (FLAG_ZERO | FLAG_NEGATIVE))) pc = inst.imm; goto vm_fetch;
+op_OP_JZO:  if (flags & FLAG_ZERO) pc += inst.imm;                  goto vm_fetch;
+op_OP_JNZO: if (!(flags & FLAG_ZERO)) pc += inst.imm;               goto vm_fetch;
+op_OP_JLTO: if (flags & FLAG_NEGATIVE) pc += inst.imm;              goto vm_fetch;
+op_OP_JGTO: if (!(flags & (FLAG_ZERO | FLAG_NEGATIVE))) pc += inst.imm; goto vm_fetch;
 
-            case OP_JZO:
-                if (vm->flags & FLAG_ZERO) vm->PC += inst.imm;
-                break;
+op_OP_PUSH:
+    if (inst.src < MAX_REGS) {
+        if (sp == 0) VM_FAULT_AND_CONTINUE(VM_FAULT_STACK_OVERFLOW, "Stack Overflow");
+        vm->stack[--sp] = regs[inst.src];
+    }
+    goto vm_fetch;
 
-            case OP_JNZO:
-                if (!(vm->flags & FLAG_ZERO)) vm->PC += inst.imm;
-                break;
+op_OP_PUSHI:
+    if (sp == 0) VM_FAULT_AND_CONTINUE(VM_FAULT_STACK_OVERFLOW, "Stack Overflow");
+    vm->stack[--sp] = inst.imm;
+    goto vm_fetch;
 
-            case OP_JLTO:
-                if (vm->flags & FLAG_NEGATIVE) vm->PC += inst.imm;
-                break;
+op_OP_POP:
+    if (inst.dest < MAX_REGS) {
+        if (sp == MAX_STACK_SIZE) VM_FAULT_AND_CONTINUE(VM_FAULT_STACK_UNDERFLOW, "Stack Underflow");
+        regs[inst.dest] = vm->stack[sp++];
+    }
+    goto vm_fetch;
 
-            case OP_JGTO:
-                if (!(vm->flags & (FLAG_ZERO | FLAG_NEGATIVE))) vm->PC += inst.imm;
-                break;
+op_OP_CALL:
+    if (csp == 0) VM_FAULT_AND_CONTINUE(VM_FAULT_CALL_STACK_OVERFLOW, "Call Stack Overflow");
+    vm->call_stack[--csp] = pc;
+    pc = inst.imm;
+    goto vm_fetch;
 
-            case OP_PUSH:
-                if (inst.src < MAX_REGS && vm->SP > 0)
-                    vm->stack[--vm->SP] = vm->regs[inst.src];
-                break;
+op_OP_CALLR:
+    if (csp == 0) VM_FAULT_AND_CONTINUE(VM_FAULT_CALL_STACK_OVERFLOW, "Call Stack Overflow");
+    vm->call_stack[--csp] = pc;
+    pc += inst.imm;
+    goto vm_fetch;
 
-            case OP_PUSHI:
-                if (vm->SP > 0)
-                    vm->stack[--vm->SP] = inst.imm;
-                break;
+op_OP_RET:
+    if (csp == MAX_STACK_SIZE) VM_FAULT_AND_CONTINUE(VM_FAULT_CALL_STACK_UNDERFLOW, "Call Stack Underflow");
+    pc = vm->call_stack[csp++];
+    goto vm_fetch;
 
-            case OP_POP:
-                if (inst.dest < MAX_REGS && vm->SP < MAX_STACK_SIZE)
-                    vm->regs[inst.dest] = vm->stack[vm->SP++];
-                break;
+op_OP_LOAD:
+    if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
+        vword addr = regs[inst.src] + (vword)inst.imm;
+        if (addr + sizeof(vword) > RAM_SIZE)
+            VM_FAULT_AND_CONTINUE(VM_FAULT_OUT_OF_BOUNDS, "LOAD out of bounds");
+        memcpy(&regs[inst.dest], &mem->ram[addr], sizeof(vword));
+    }
+    goto vm_fetch;
 
-            case OP_CALL:
-                if (vm->CSP > 0) {
-                    vm->call_stack[--vm->CSP] = vm->PC;
-                    vm->PC = inst.imm;
+op_OP_LOAD_PC:
+    if (inst.dest < MAX_REGS) {
+        vword addr = (pc * sizeof(Inst)) + (vword)inst.imm;
+        if (addr + sizeof(vword) > RAM_SIZE)
+            VM_FAULT_AND_CONTINUE(VM_FAULT_OUT_OF_BOUNDS, "LOAD_PC out of bounds");
+        memcpy(&regs[inst.dest], &mem->ram[addr], sizeof(vword));
+    }
+    goto vm_fetch;
+
+op_OP_STORE:
+    if (inst.src < MAX_REGS && inst.dest < MAX_REGS) {
+        vword addr = regs[inst.dest] + (vword)inst.imm;
+        if (addr + sizeof(vword) > RAM_SIZE)
+            VM_FAULT_AND_CONTINUE(VM_FAULT_OUT_OF_BOUNDS, "STORE out of bounds");
+        memcpy(&mem->ram[addr], &regs[inst.src], sizeof(vword));
+    }
+    goto vm_fetch;
+
+op_OP_LOADB:
+    if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
+        vword addr = regs[inst.src] + (vword)inst.imm;
+        if (addr >= RAM_SIZE)
+            VM_FAULT_AND_CONTINUE(VM_FAULT_OUT_OF_BOUNDS, "LOADB out of bounds");
+        regs[inst.dest] = mem->ram[addr];
+    }
+    goto vm_fetch;
+
+op_OP_LOADB_PC:
+    if (inst.dest < MAX_REGS) {
+        vword addr = (pc * sizeof(Inst)) + (vword)inst.imm;
+        if (addr >= RAM_SIZE)
+            VM_FAULT_AND_CONTINUE(VM_FAULT_OUT_OF_BOUNDS, "LOADB_PC out of bounds");
+        regs[inst.dest] = mem->ram[addr];
+    }
+    goto vm_fetch;
+
+op_OP_STOREB:
+    if (inst.src < MAX_REGS && inst.dest < MAX_REGS) {
+        vword addr = regs[inst.dest] + (vword)inst.imm;
+        if (addr >= RAM_SIZE)
+            VM_FAULT_AND_CONTINUE(VM_FAULT_OUT_OF_BOUNDS, "STOREB out of bounds");
+        mem->ram[addr] = (u8)regs[inst.src];
+    }
+    goto vm_fetch;
+
+op_OP_SYS:
+    VM_SYNC_STATE();
+    if (vm->syscall_handler) {
+        vm->syscall_handler(vm, mem, (u32)inst.imm);
+    } else {
+        switch (inst.imm) {
+            case 1: putchar((char)vm->regs[0]); break;
+            case 2:
+                if (vm->regs[0] < vm->str_table.count) {
+                    PRINTF("%s", VM_get_string(vm, (u32)vm->regs[0]));
                 } else {
-                    PRINTF("Fault: Call Stack Overflow\n");
-                    vm->is_running = 0;
+                    VM_fault(vm, mem, VM_FAULT_OUT_OF_BOUNDS, "SYS 2: bad string id");
                 }
                 break;
-
-            case OP_CALLR:
-                if (vm->CSP > 0) {
-                    vm->call_stack[--vm->CSP] = vm->PC;
-                    vm->PC += inst.imm;
-                }
-                break;
-
-            case OP_RET:
-                if (vm->CSP < MAX_STACK_SIZE) {
-                    vm->PC = vm->call_stack[vm->CSP++];
-                } else {
-                    PRINTF("Fault: Call Stack Underflow\n");
-                    vm->is_running = 0;
-                }
-                break;
-
-            case OP_LOAD:
-                if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
-                    vword addr = vm->regs[inst.src] + (vword)inst.imm;
-                    if (addr + sizeof(vword) <= RAM_SIZE) {
-                        vword val;
-                        memcpy(&val, &mem->ram[addr], sizeof(vword));
-                        vm->regs[inst.dest] = val;
-                    }
-                }
-                break;
-
-            case OP_LOAD_PC:
-                if (inst.dest < MAX_REGS) {
-                    vword addr = (vm->PC * sizeof(Inst)) + (vword)inst.imm;
-                    if (addr + sizeof(vword) <= RAM_SIZE) {
-                        vword val;
-                        memcpy(&val, &mem->ram[addr], sizeof(vword));
-                        vm->regs[inst.dest] = val;
-                    }
-                }
-                break;
-
-            case OP_STORE:
-                if (inst.src < MAX_REGS && inst.dest < MAX_REGS) {
-                    vword addr = vm->regs[inst.dest] + (vword)inst.imm;
-                    if (addr + sizeof(vword) <= RAM_SIZE) {
-                        memcpy(&mem->ram[addr], &vm->regs[inst.src], sizeof(vword));
-                    }
-                }
-                break;
-
-            case OP_LOADB:
-                if (inst.dest < MAX_REGS && inst.src < MAX_REGS) {
-                    vword addr = vm->regs[inst.src] + (vword)inst.imm;
-                    if (addr < RAM_SIZE) {
-                        vm->regs[inst.dest] = mem->ram[addr];
-                    }
-                }
-                break;
-
-            case OP_LOADB_PC:
-                if (inst.dest < MAX_REGS) {
-                    vword addr = (vm->PC * sizeof(Inst)) + (vword)inst.imm;
-                    if (addr < RAM_SIZE) {
-                        vm->regs[inst.dest] = mem->ram[addr];
-                    }
-                }
-                break;
-
-            case OP_STOREB:
-                if (inst.src < MAX_REGS && inst.dest < MAX_REGS) {
-                    vword addr = vm->regs[inst.dest] + (vword)inst.imm;
-                    if (addr < RAM_SIZE) {
-                        mem->ram[addr] = (u8)vm->regs[inst.src];
-                    }
-                }
-                break;
-
-            case OP_SYS:
-                if (vm->syscall_handler) {
-                    vm->syscall_handler(vm, mem, (u32)inst.imm);
-                } else {
-                    switch (inst.imm) {
-                        case 1: putchar((char)vm->regs[0]); break;
-                        case 2:
-                            if (vm->regs[0] < RAM_SIZE) {
-                                PRINTF("%s", VM_get_string(vm, (u32)vm->regs[0]));
-                            }
-                            break;
-                        default:
-                            PRINTF("Fault: Unhandled Syscall %d (No handler set)\n", (int)inst.imm);
-                            vm->is_running = 0;
-                            break;
-                    }
-                }
-                break;
-
-            case OP_HALT:
-                vm->is_running = 0;
-                PRINTF("\n--- VM Halted ---\n");
-                for (int i = 0; i < MAX_REGS; i++) {
-                   PRINTF("R%-2d: 0x" FMT_WORD_HEX " (" FMT_WORD_DEC ")\n", i, vm->regs[i], vm->regs[i]);
-                }
-                break;
-
             default:
-                PRINTF("Fault: Invalid Opcode 0x%02X at PC=0x" FMT_WORD_HEX "\n", inst.opcode, vm->PC - 1);
-                vm->is_running = 0;
-                return -1;
+                VM_fault(vm, mem, VM_FAULT_UNHANDLED_SYSCALL,
+                         "Unhandled Syscall %d (No handler set)", (int)inst.imm);
+                break;
         }
     }
-    return 0;
+    pc = vm->PC; flags = vm->flags; sp = vm->SP; csp = vm->CSP;
+    if (!vm->is_running) goto vm_exit;
+    goto vm_fetch;
+
+vm_default:
+    if (inst.opcode == OP_HALT) {
+        VM_SYNC_STATE();
+        vm->is_running = 0;
+        PRINTF("\n--- VM Halted ---\n");
+        for (int i = 0; i < MAX_REGS; i++) {
+            PRINTF("R%-2d: 0x" FMT_WORD_HEX " (" FMT_WORD_DEC ")\n", i, vm->regs[i], vm->regs[i]);
+        }
+        goto vm_exit;
+    }
+    VM_SYNC_STATE();
+    VM_fault(vm, mem, VM_FAULT_INVALID_OPCODE,
+             "Invalid Opcode 0x%02X at PC=0x" FMT_WORD_HEX, inst.opcode, pc - 1);
+    goto vm_exit;
+
+vm_exit:
+    VM_SYNC_STATE();
+    return vm->is_running ? 0 : -1;
+
+#undef VM_SYNC_STATE
+#undef VM_FAULT_AND_CONTINUE
+#undef VM_UPDATE_FLAGS
 }
 
 static inline int VM_export_stream(VM *vm, FILESTRUCT *f, const Inst *program, size_t prog_len,
@@ -652,7 +764,7 @@ static inline void VM_printf(VM *vm, Memory *mem, int reg_base, int arg_count, c
             continue;
         }
 
-        p++; // Skip '%'
+        p++;
         if (*p == '%') {
             putchar('%');
             p++;
